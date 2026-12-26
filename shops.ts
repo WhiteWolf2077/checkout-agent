@@ -1,4 +1,4 @@
-// Practice and demo shops. They exist to be clicked through, and their robots.txt allows it.
+// Practice and demo shops. They exist to be clicked through, and none of them forbids it in a robots.txt.
 export type Shop = {
   url: string; system: string; want: string; hint?: string;
   done: RegExp;    // only on the page that confirms the order

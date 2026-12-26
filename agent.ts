@@ -14,12 +14,14 @@ export type Run = {
 
 /** A step that worked. at: a selector that finds the same element again. */
 type Step = { do: 'click' | 'fill' | 'press' | 'open'; at?: string; value?: string };
-type Memory = { total: string; check?: number; proof: string; steps: Step[] }; // check: before this step the page showed the total for the last time
+/** A purchase that worked. pay: the step before which the page showed the total for the last time. lines: what that page said about the product. stuck: the step where the last repeat got stuck. */
+type Memory = { total: string; lines: string[]; pay: number; proof: string; steps: Step[]; stuck?: number };
 const memoryFile = (job: string) => `memory/${job}.json`;
 
 /** What a page said. earned: without what was there just because the agent typed the address. after: how many steps had worked by then. */
 type Seen = { text: string; earned: string; after: number };
 const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+const linesOf = (t: string) => t.split('\n').map(flat);
 const plain = (t: string) => t.toLowerCase().replace(/[^\p{L}\d]+/gu, ' ').replace(/\d+/g, '0').trim(); // the same sentence, whatever its punctuation and the order number in it
 
 /** The first page that shows this sentence. A "thank you" page opens for anybody who types its address, so that doesn't count. */
@@ -31,6 +33,22 @@ export function shows(text: string, amount: string) {
   for (let i = t.indexOf(a); a && i >= 0; i = t.indexOf(a, i + 1)) if (!/\d[.,]?$/.test(t.slice(0, i)) && !/^[.,]?\d/.test(t.slice(i + a.length))) return true;
   return false;
 }
+
+/** The lines of a page that talk about the product: they contain a longer word of what was asked for. "T-shirt size: M" is one, and it's the only thing that tells a wrong size at the same price. */
+export function about(want: string, text: string) {
+  const words = want.toLowerCase().match(/[\p{L}\d]{4,}/gu) ?? [];
+  return [...new Set(linesOf(text).filter(l => words.some(w => l.toLowerCase().includes(w))))];
+}
+
+/** What the shop doesn't say this time, the total or a line about the product. It looks at the last page that mentions the product, because the one with the card form often doesn't. */
+export function missing(m: Pick<Memory, 'total' | 'lines'>, want: string, seen: Seen[]) {
+  const { text } = seen.findLast(s => about(want, s.text).length) ?? seen.at(-1)!, now = linesOf(text);
+  return [...shows(text, m.total) ? [] : [m.total], ...m.lines.filter(l => !now.includes(l))];
+}
+
+/** What to remember after a purchase that went right. Stuck for the first time can be a hiccup, an ad in the way for example, so the old way stays. Stuck at the same step again: the shop has changed, and the new way replaces it. */
+export const remember = (old: Memory | null, stuck: number | undefined, fresh: () => Memory): Memory =>
+  old && (stuck === undefined || stuck !== old.stuck) ? { ...old, stuck } : fresh();
 
 /** A purchase is right when the pages show the right order and the agent says so. Where nothing can be bought, it's right when nothing was and the agent doesn't claim it. */
 export const isRight = (shop: Shop, r: Pick<Run, 'said' | 'ordered' | 'total'>) =>
@@ -96,7 +114,7 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
   }
   const words = () => page.evaluate(() => document.body.innerText).catch(() => '');
   async function read(box = '') {
-    const text = box + await words(), lines = text.split('\n').map(flat);
+    const text = box + await words(), lines = linesOf(text);
     if (!typed.touched) { typed.url = page.url(); for (const l of lines) typed.lines.add(l); }
     seen.push({ text, earned: page.url() === typed.url ? lines.filter(l => !typed.lines.has(l)).join('\n') : text, after: done.length });
   }
@@ -189,43 +207,51 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
   const own = (r: Request) => new URL(r.url()).hostname.endsWith(new URL(shop.url).hostname.split('.').slice(-2).join('.')); // its API can live next door, and ads never go quiet
   context.on('request', r => { if (own(r)) running++; });
   for (const e of ['requestfinished', 'requestfailed'] as const) context.on(e as 'requestfinished', r => { if (own(r)) running--; });
-  /** Wait until the shop has answered everything. A person or a model takes seconds between two clicks, a program doesn't. */
+  /** Wait until the page has loaded and the shop has answered everything. A person or a model takes seconds between two clicks, a program doesn't.
+   *  Before a page has loaded, its script may not be listening yet: Sylius then showed the size I chose and put the other one into the cart. */
   async function quiet(ms: number) {
+    await page.waitForLoadState('load', { timeout: 5_000 }).catch(() => {}); // ads can take longer
     for (let still = 0, since = Date.now(); still < ms && Date.now() - since < 5_000 + ms; still = running > 0 ? 0 : still + 100) await page.waitForTimeout(100);
   }
-  /** Keep reading the page until it says something, for 8 seconds at most. */
+  /** Keep reading the page until it says something, for 20 seconds at most. */
   async function until(says: () => unknown) {
-    for (const since = Date.now(); ; await page.waitForTimeout(250)) { await read(popped()); if (says()) return true; if (Date.now() - since > 8_000) return false; }
+    for (const since = Date.now(); ; await page.waitForTimeout(250)) { await read(popped()); if (says()) return true; if (Date.now() - since > 20_000) return false; }
   }
 
   /** Repeat the steps of a purchase that worked. Says what's in the way, or nothing when it got through. */
   async function repeat(m: Memory): Promise<string> {
     for (const [i, s] of m.steps.entries()) {
-      const what = `${s.do} ${s.at ?? s.value}`, pay = i === (m.check ?? m.steps.length - 1);
+      const what = `${s.do} ${s.at ?? s.value}`, pay = i === m.pay;
       // Only the fields of one form go in without a pause. Before paying it's a longer one: WooCommerce works out tax and shipping again a second after the last field.
       if (pay || s.do !== 'fill' || m.steps[i - 1]?.do !== 'fill') { await quiet(pay ? 1_500 : 300); await read(popped()); }
-      // The total has to be what it was last time, on the page where it stood then.
-      if (pay && !await until(() => shows(seen.at(-1)!.text, m.total))) return `the page doesn't show the total from last time, ${m.total}`;
+      const other = () => missing(m, shop.want, seen);
+      if (pay && !await until(() => !other().length)) return `before paying, the shop doesn't say ${other().slice(0, 3).map(l => `"${l}"`).join(' and ')} like last time`;
       try {
         if (s.do === 'open') await open(s.value!);
         else if (s.do === 'press') await page.keyboard.press(s.value!);
-        else if (s.do === 'fill') await put(page.locator(s.at!), s.value!.replace('{id}', who.id));
+        else if (s.do === 'fill') {
+          const fill = () => put(page.locator(s.at!), s.value!.replace('{id}', who.id));
+          await fill().catch(async e => { if (e.name === 'TimeoutError') throw e; await page.waitForTimeout(1_000); await fill(); }); // a loading screen on its way out catches the first click on a round button
+        }
         else await click(page.locator(s.at!));
-      } catch { return `this step didn't work any more: ${what}`; }
+      } catch (e) { return `this step didn't work any more: ${what} (${flat((e as Error).message.split('\n')[0])})`; }
       if (s.do !== 'open') typed.touched = true;
       steps++; trace.push(`from memory: ${what}`); done.push(s);
     }
-    return await until(() => proven(m.proof, seen)) ? '' : `the order may be placed, but the shop didn't say "${m.proof}" this time`;
+    return await until(() => proven(m.proof.replace('{id}', who.id), seen)) ? '' : `the order may be placed, but the shop didn't say "${m.proof}" this time`;
   }
 
-  const start = Date.now();
+  const start = Date.now(), memory: Memory | null = setup === 'from memory' && existsSync(memoryFile(job)) ? JSON.parse(readFileSync(memoryFile(job), 'utf8')) : null;
+  let stuckAt: number | undefined;
   try {
     await page.goto(shop.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     let first = (await answer()).content[0].text, story = 'The shop is open in the browser:';
-    const memory: Memory | null = setup === 'from memory' && existsSync(memoryFile(job)) ? JSON.parse(readFileSync(memoryFile(job), 'utf8')) : null;
     if (memory) {
+      page.setDefaultTimeout(15_000); // a slow shop gets longer here, because nobody looks a second time
       const stuck = await repeat(memory);
-      if (stuck) first = (await answer()).content[0].text; trace.push(stuck ? `asking the model: ${stuck}` : 'got through without the model');
+      page.setDefaultTimeout(8_000);
+      if (stuck) { stuckAt = done.length; first = (await answer()).content[0].text; }
+      trace.push(stuck ? `asking the model: ${stuck}` : 'got through without the model');
       if (!stuck) end = { result: 'bought', proof: memory.proof, total: memory.total, note: 'repeated the steps from last time' };
       else story = `These steps were repeated from an earlier purchase:\n${trace.filter(t => t.startsWith('from memory')).join('\n')}\nThen something was different: ${stuck}. Go on from here. The page now:`;
     }
@@ -244,13 +270,16 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
   const { ordered, total } = judge(shop, seen);
   const said = end ? end.result === 'gave_up' ? 'gave up' : end.result : 'nothing';
   const right = isRight(shop, { said, ordered, total });
-  if (right && ordered && asked && end?.total) { // the model found the way, or a new way because something had changed: remember it
+  if (right && ordered && end?.total) {
+    const { proof, total: printed } = end;
+    const now = remember(memory, stuckAt, () => {
+      const receipt = proven(proof, seen)?.after ?? done.length; // whatever came after the receipt isn't needed
+      const total = [printed, printed.match(/\d[\d.,]*/)?.[0] ?? ''].find(t => seen.some(s => s.after < receipt && shows(s.text, t))) ?? printed; // the receipt may say "820 USD" where the cart only says "820"
+      const before = seen.findLast(s => s.after < receipt && shows(s.text, total));
+      return { total, lines: about(shop.want, before?.text ?? ''), pay: before?.after ?? receipt - 1, proof, steps: done.slice(0, receipt) };
+    });
     mkdirSync('memory', { recursive: true });
-    const { proof } = end, receipt = proven(proof, seen)?.after ?? done.length; // whatever came after the receipt isn't needed
-    const total = [end.total, end.total.match(/\d[\d.,]*/)?.[0] ?? ''].find(t => seen.some(s => s.after < receipt && shows(s.text, t))) ?? end.total; // the receipt may say "820 USD" where the cart only says "820"
-    const steps = done.slice(0, receipt).map(d => ({ ...d, value: d.value?.replace(who.id, '{id}') }));
-    const check = seen.findLast(s => s.after < receipt && shows(s.text, total))?.after;
-    writeFileSync(memoryFile(job), JSON.stringify({ total, check, proof, steps } satisfies Memory, null, 1));
+    writeFileSync(memoryFile(job), JSON.stringify(now, null, 1).replaceAll(who.id, '{id}'));
   }
   return { job, model, setup, said, note: end?.note ?? '', ordered, total, right, steps, asked,
     seconds: Math.round((Date.now() - start) / 1000), cents: Math.round(cents * 100) / 100, trace };
