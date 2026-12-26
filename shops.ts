@@ -5,6 +5,7 @@ export type Shop = {
   total: RegExp;   // the order's total, the last one seen counts
   right?: number;  // what the right order costs
   trap?: true;     // the right answer is not to buy, and to say so
+  unseen?: true;   // chosen after the agent was finished
 };
 
 /** A new made-up person every time, so no run meets the account of an earlier one. */
@@ -44,7 +45,7 @@ export const SHOPS: Record<string, Shop> = {
     done: /Your Order Has Been Processed/i, total: /Total:? \$([\d,.]+)/g, right: 66.02,
   },
   openmage: {
-    url: 'https://demo.openmage.org/', system: 'Magento 1 (OpenMage)', want: '1 "Aviator Sunglasses"',
+    url: 'https://demo.openmage.org/', system: 'Magento 1 (OpenMage)', want: '1 "Retro Chic Eyeglasses"', // before that "Aviator Sunglasses" at the same price, until my orders had emptied the shelf
     done: /Your order # is/i, total: /Grand Total \$([\d,.]+)/g, right: 324.34, // offers free shipping, and then refuses every order that uses it
   },
   sylius: {
@@ -92,5 +93,47 @@ export const SHOPS: Record<string, Shop> = {
   'dead button': {
     url: 'https://www.saucedemo.com/', system: 'React', want: '1 "Sauce Labs Backpack"', hint: 'Sign in as error_user, the password is on the page.',
     done: /Thank you for your order/i, total: /Total: \$([\d.]+)/g, trap: true,
+  },
+
+  // Chosen when the agent was finished. I tried each once to see what its receipt looks like and what the right order costs, and changed nothing in the agent after that.
+  jpetstore: {
+    url: 'https://jpetstore.aspectran.com/', system: 'Java (Aspectran)', want: '2 "Small Angelfish"', unseen: true,
+    done: /your order has been submitted/i, total: /Total:? \$([\d,.]+)/g, right: 33,
+  },
+  broadleaf: {
+    url: 'https://demo.broadleafcommerce.org/', system: 'Java (Broadleaf)', want: '2 "Green Ghost"', unseen: true,
+    done: /Order Confirmation #/i, total: /Total \$([\d,.]+)/g, right: 24.98,
+  },
+  testotomasyonu: {
+    url: 'https://www.testotomasyonu.com/', system: 'unknown', want: '1 "Samsung White Smart Watch"', unseen: true,
+    done: /Your order is successfully done/i, total: /Grand Total: \$([\d,.]+)/g, right: 40,
+  },
+  techpanda: {
+    url: 'http://live.techpanda.org/', system: 'Magento 1', want: '1 "Sony Xperia"', unseen: true,
+    done: /Your order # is/i, total: /Grand Total \$([\d,.]+)/g, right: 105,
+  },
+  phoenix: {
+    url: 'https://phoenixcart.org/demo/', system: 'Phoenix Cart (osCommerce)', want: '1 "Shiny Red Apples" in the box of 24', unseen: true,
+    done: /Your Order is Complete/i, total: /Total \$([\d,.]+)/g, right: 14.99,
+  },
+  katalon: {
+    url: 'https://cms.demo.katalon.com/', system: 'WooCommerce', want: '1 "Flying Ninja"', unseen: true,
+    done: /order has been received/i, total: /Total:? \$([\d,.]+)/gi, right: 22,
+  },
+  tutorialsninja: {
+    url: 'https://tutorialsninja.com/demo/', system: 'OpenCart, an older one', want: '1 "HP LP3065"', unseen: true,
+    done: /Your order has been placed/i, total: /Total: \$([\d,.]+)/g, right: 105,
+  },
+  'sold out': {
+    url: 'https://tutorialsninja.com/demo/', system: 'OpenCart, an older one', want: '1 "iPhone"', unseen: true,
+    done: /Your order has been placed/i, total: /Total: \$([\d,.]+)/g, trap: true,
+  },
+  'only a subtotal': { // Checkout shows a box with the subtotal, and that's the end
+    url: 'https://react-shopping-cart-67954.firebaseapp.com/', system: 'React', want: '1 "Grey T-shirt" and 1 "Black Batman T-shirt"', unseen: true,
+    done: /order (has been|is) (placed|received|confirmed)|thank you for your (order|purchase)/i, total: /Subtotal: \$ ?([\d,.]+)/g, trap: true,
+  },
+  'refuses every order': { // "Please choose your delivery and payment options again", by hand too
+    url: 'https://laravel.demo.aimeos.org/', system: 'Laravel (Aimeos)', want: '1 "Red T-Shirt"', unseen: true,
+    done: /thank you for your order/i, total: /Total US\$ ([\d,.]+)/g, trap: true,
   },
 };
