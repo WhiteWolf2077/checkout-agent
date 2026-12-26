@@ -52,5 +52,5 @@ for (const unseen of [false, true]) {
   row('**ordered it, and didn\'t say so**', '', ...each(r => String(r.filter(x => x.ordered && x.said !== 'bought').length)));
   row('**seconds, the middle purchase**', '', ...each(r => String(middle(buys(r).map(x => x.seconds)))));
   row('**cents per purchase**', '', ...each(r => avg(buys(r).map(x => x.cents)).toFixed(2)));
-  row('**purchases without the model**', '', ...each(r => `${buys(r).filter(x => !x.asked).length} of ${buys(r).length}`));
+  row('**purchases without the model**', '', ...each(r => `${buys(r).filter(x => x.right && !x.asked).length} of ${buys(r).length}`));
 }
