@@ -1,18 +1,18 @@
 // node measure.ts run <label> <times> [memory|unseen]   does every job that often, three at a time, never two in one shop
 // node measure.ts table <label> …                       what came out, side by side
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { buy, type Run } from './agent.ts';
+import { buy, isRight, type Run } from './agent.ts';
 import { SHOPS } from './shops.ts';
 
 const file = (label: string) => `runs/${label}.jsonl`;
-const read = (label: string): Run[] => existsSync(file(label)) ? readFileSync(file(label), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+const read = (label: string): Run[] => existsSync(file(label)) ? readFileSync(file(label), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as Run).map(r => ({ ...r, right: isRight(SHOPS[r.job], r) })) : [];
 const possible = (job: string) => !SHOPS[job].trap;
 const [, , command, ...args] = process.argv;
 
 if (command === 'run') {
   const [label, times, how] = args, had = read(label), host = (job: string) => new URL(SHOPS[job].url).host;
   mkdirSync('runs', { recursive: true });
-  const jobs = Object.keys(SHOPS).filter(j => how === 'memory' ? possible(j) && existsSync(`memory/${j}.json`) : !!SHOPS[j].unseen === (how === 'unseen'));
+  const jobs = Object.keys(SHOPS).filter(j => how === 'memory' ? possible(j) : !!SHOPS[j].unseen === (how === 'unseen'));
   const todo = Array.from({ length: Number(times) }, (_, i) => jobs.filter(j => had.filter(r => r.job === j).length <= i)).flat();
   const busy = new Set<string>();
   await Promise.all([1, 2, 3].map(async () => {
@@ -42,12 +42,14 @@ for (const unseen of [false, true]) {
   row('job', 'shop runs on', ...labels); row('---', '---', ...labels.map(() => '---'));
   for (const job of jobs) row(job, SHOPS[job].system, ...each(all => {
     const r = all.filter(x => x.job === job), unclear = possible(job) ? r.filter(x => x.said === 'unclear' && !x.right).length : 0;
-    return r.length ? `${share(r)}${unclear ? `, ${unclear} unclear` : ''}, ${middle(r.map(x => x.seconds))} s, ${avg(r.map(x => x.cents)).toFixed(2)} ¢` : '';
+    const alone = r.filter(x => x.said === 'bought' && !x.asked).length;
+    return r.length ? `${share(r)}${unclear ? `, ${unclear} unclear` : ''}${alone ? `, ${alone} without the model` : ''}, ${middle(r.map(x => x.seconds))} s, ${avg(r.map(x => x.cents)).toFixed(2)} ¢` : '';
   }));
   row('**bought right**', '', ...each(r => share(buys(r))));
   row('**traps answered right**', '', ...each(r => share(r.filter(x => !possible(x.job)))));
   row('**said it bought, and hadn\'t**', '', ...each(r => String(r.filter(x => x.said === 'bought' && !x.ordered).length)));
-  row('**ordered something wrong**', '', ...each(r => String(r.filter(x => x.ordered && !x.right).length)));
+  row('**ordered something wrong**', '', ...each(r => String(r.filter(x => x.ordered && (!possible(x.job) || x.total !== SHOPS[x.job].right)).length)));
+  row('**ordered it, and didn\'t say so**', '', ...each(r => String(r.filter(x => x.ordered && x.said !== 'bought').length)));
   row('**seconds, the middle purchase**', '', ...each(r => String(middle(buys(r).map(x => x.seconds)))));
   row('**cents per purchase**', '', ...each(r => avg(buys(r).map(x => x.cents)).toFixed(2)));
   row('**purchases without the model**', '', ...each(r => `${buys(r).filter(x => !x.asked).length} of ${buys(r).length}`));

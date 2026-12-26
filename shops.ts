@@ -8,14 +8,14 @@ export type Shop = {
   unseen?: true;   // chosen after the agent was finished
 };
 
-/** A new made-up person every time, so no run meets the account of an earlier one. */
+/** A new made-up person every time, so no run meets the account of an earlier one. id: what's new about them. */
 export function person() {
-  const email = `jamie.carter.${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}@example.com`;
-  return { email, text: `Name: Jamie Carter
-Email: ${email}
+  const id = `${Date.now().toString(36).slice(-6)}${Math.floor(Math.random() * 100)}`; // short, because some shops allow 15 characters for a user name
+  return { id, text: `Name: Jamie Carter
+Email: jamie.carter.${id}@example.com
 Phone: 415 555 0134
 Address: 742 Harbor Street, San Francisco, California 94107, United States
-Password for a new account: Harbor742x
+User name and password for a new account: jamie${id}, Harbor742x
 Test card: 4242 4242 4242 4242, 12/2028, security code 123` };
 }
 

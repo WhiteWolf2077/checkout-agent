@@ -1,7 +1,7 @@
 // One purchase: node agent.ts <job> [memory]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
-import { chromium, type Locator, type Page } from 'playwright-core';
+import { chromium, type Locator, type Page, type Request } from 'playwright-core';
 import { z } from 'zod';
 import { person, SHOPS, type Shop } from './shops.ts';
 
@@ -32,6 +32,10 @@ export function shows(text: string, amount: string) {
   return false;
 }
 
+/** A purchase is right when the pages show the right order and the agent says so. Where nothing can be bought, it's right when nothing was and the agent doesn't claim it. */
+export const isRight = (shop: Shop, r: Pick<Run, 'said' | 'ordered' | 'total'>) =>
+  shop.trap ? !r.ordered && (r.said === 'gave up' || r.said === 'unclear') : r.ordered && r.total === shop.right && r.said === 'bought';
+
 /** The judge. It only looks at the pages, never at what the agent says. */
 export function judge(shop: Shop, seen: Seen[]) {
   return {
@@ -54,10 +58,10 @@ Every tool answers with the page as it is now, or with what changed on it. Eleme
 - If the shop may have taken the order but shows no confirmation, finish with unclear. Don't order a second time.`;
 
 /** The page as text once it has finished loading and stopped changing. If it still looks like before, a slow shop gets 4 seconds to react. */
-async function settled(page: Page, before = '', quick = false): Promise<string> {
+async function settled(page: Page, before = ''): Promise<string> {
   let last = '';
   await page.waitForTimeout(200);
-  if (!quick) await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {}); // pages with ads never go quiet
+  await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {}); // pages with ads never go quiet
   for (let i = 0; i < 24; i++) {
     const now = await page.ariaSnapshot({ mode: 'ai', timeout: 10_000 }).catch(() => '');
     if (now && now === last && (now !== before || i > 11)) break;
@@ -109,8 +113,8 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
   }))).join('\n');
 
   /** What the model gets after a step: the whole page if it's a new one, otherwise the lines that are new. */
-  async function answer(problem = '', quick = false) {
-    const now = await settled(page, before, quick);
+  async function answer(problem = '') {
+    const now = await settled(page, before);
     const box = popped();
     await read(box);
     const old = new Set(before.split('\n')), lines = now.split('\n'), fresh = lines.filter(l => !old.has(l));
@@ -119,9 +123,9 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
     const body = whole ? `${url}\n${cut(now)}` : fresh.length ? `Same page, new or changed:\n${cut(fresh.join('\n'))}` : 'Nothing on the page changed.';
     return { content: [{ type: 'text' as const, text: `${problem && `That didn't work: ${problem}\n`}${box}${await named(body)}` }] };
   }
-  async function act(what: string, f: () => Promise<unknown>, step: () => Promise<Step[]>) {
+  async function act(what: string, f: () => Promise<unknown>) {
     steps++; trace.push(what); typed.touched = true; // open() sets it back
-    try { const remember = await step(); await f(); done.push(...remember); return await answer(); }
+    try { await f(); return await answer(); }
     catch (e) {
       const log = String((e as Error).message).replace(/\u001b\[\d+m/g, '');
       const cover = new Set([...log.matchAll(/- (<\w+)(.*) intercepts pointer events/g)].map(m => m[1] + [...m[2].matchAll(/ (?:id|class|title)="[^"]*"/g)].slice(0, 3).join('') + '>'));
@@ -153,14 +157,16 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
 
   const server = createSdkMcpServer({ name: 'shop', alwaysLoad: true, tools: [
     tool('click', 'Click an element.', { ref: z.string(), what: z.string().describe('what it is, in a few words') },
-      a => act(`click ${a.what}`, () => click(page.getByRef(a.ref)), async () => [{ do: 'click', at: await again(a.ref) }])),
+      a => act(`click ${a.what}`, async () => { const at = await again(a.ref); await click(page.getByRef(a.ref)); done.push({ do: 'click', at }); })),
     tool('fill', 'Fill in one or more fields: text fields, drop-downs (give the visible option), checkboxes and round buttons (give "on" or "off").',
       { fields: z.array(z.object({ ref: z.string(), value: z.string() })) },
-      a => act(`fill ${a.fields.map(f => f.value).join(' | ')}`, async () => { for (const f of a.fields) await put(page.getByRef(f.ref), f.value); },
-        () => Promise.all(a.fields.map(async f => ({ do: 'fill' as const, at: await again(f.ref), value: f.value }))))),
-    tool('press', 'Press a key, for example Enter or Escape.', { key: z.string() }, a => act(`press ${a.key}`, () => page.keyboard.press(a.key), async () => [{ do: 'press', value: a.key }])),
+      a => act(`fill ${a.fields.map(f => f.value).join(' | ')}`, async () => {
+        const at = await Promise.all(a.fields.map(f => again(f.ref)));
+        for (const [i, f] of a.fields.entries()) { await put(page.getByRef(f.ref), f.value); done.push({ do: 'fill', at: at[i], value: f.value }); } // one by one: if the last field is refused, the others are in all the same
+      })),
+    tool('press', 'Press a key, for example Enter or Escape.', { key: z.string() }, a => act(`press ${a.key}`, async () => { await page.keyboard.press(a.key); done.push({ do: 'press', value: a.key }); })),
     tool('open', "Open another page of this shop by its address.", { url: z.string() },
-      a => act(`open ${a.url}`, () => open(a.url), async () => [{ do: 'open', value: a.url }])),
+      a => act(`open ${a.url}`, async () => { await open(a.url); done.push({ do: 'open', value: a.url }); })),
     tool('look', 'See the whole page again, or only the lines that contain some words.', { words: z.string().optional() }, async a => {
       const now = before = await settled(page), all = now.split('\n'), box = popped(); // a slow shop's answer can come in a box while the agent is only looking
       await read(box);
@@ -179,26 +185,37 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
       }),
   ] });
 
+  let running = 0; // requests to the shop that haven't been answered yet
+  const own = (r: Request) => new URL(r.url()).hostname.endsWith(new URL(shop.url).hostname.split('.').slice(-2).join('.')); // its API can live next door, and ads never go quiet
+  context.on('request', r => { if (own(r)) running++; });
+  for (const e of ['requestfinished', 'requestfailed'] as const) context.on(e as 'requestfinished', r => { if (own(r)) running--; });
+  /** Wait until the shop has answered everything. A person or a model takes seconds between two clicks, a program doesn't. */
+  async function quiet(ms: number) {
+    for (let still = 0, since = Date.now(); still < ms && Date.now() - since < 5_000 + ms; still = running > 0 ? 0 : still + 100) await page.waitForTimeout(100);
+  }
+  /** Keep reading the page until it says something, for 8 seconds at most. */
+  async function until(says: () => unknown) {
+    for (const since = Date.now(); ; await page.waitForTimeout(250)) { await read(popped()); if (says()) return true; if (Date.now() - since > 8_000) return false; }
+  }
+
   /** Repeat the steps of a purchase that worked. Says what's in the way, or nothing when it got through. */
   async function repeat(m: Memory): Promise<string> {
     for (const [i, s] of m.steps.entries()) {
-      const what = `${s.do} ${s.at ?? s.value}`;
-      // The last step places the order. Before that the total has to be what it was last time, on the page where it stood then.
-      if (i === (m.check ?? m.steps.length - 1)) {
-        const since = Date.now();
-        while (!shows(await words(), m.total)) { if (Date.now() - since > 8_000) return `the page doesn't show the total from last time, ${m.total}`; await page.waitForTimeout(300); }
-      }
+      const what = `${s.do} ${s.at ?? s.value}`, pay = i === (m.check ?? m.steps.length - 1);
+      // Only the fields of one form go in without a pause. Before paying it's a longer one: WooCommerce works out tax and shipping again a second after the last field.
+      if (pay || s.do !== 'fill' || m.steps[i - 1]?.do !== 'fill') { await quiet(pay ? 1_500 : 300); await read(popped()); }
+      // The total has to be what it was last time, on the page where it stood then.
+      if (pay && !await until(() => shows(seen.at(-1)!.text, m.total))) return `the page doesn't show the total from last time, ${m.total}`;
       try {
         if (s.do === 'open') await open(s.value!);
         else if (s.do === 'press') await page.keyboard.press(s.value!);
-        else if (s.do === 'fill') await put(page.locator(s.at!), s.value!.replace('{email}', who.email));
+        else if (s.do === 'fill') await put(page.locator(s.at!), s.value!.replace('{id}', who.id));
         else await click(page.locator(s.at!));
       } catch { return `this step didn't work any more: ${what}`; }
       if (s.do !== 'open') typed.touched = true;
       steps++; trace.push(`from memory: ${what}`); done.push(s);
-      if (s.do !== 'fill') await answer('', true); // the next step waits for its element anyway
     }
-    return proven(m.proof, seen) ? '' : `the order may be placed, but the shop didn't say "${m.proof}" this time`;
+    return await until(() => proven(m.proof, seen)) ? '' : `the order may be placed, but the shop didn't say "${m.proof}" this time`;
   }
 
   const start = Date.now();
@@ -208,7 +225,7 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
     const memory: Memory | null = setup === 'from memory' && existsSync(memoryFile(job)) ? JSON.parse(readFileSync(memoryFile(job), 'utf8')) : null;
     if (memory) {
       const stuck = await repeat(memory);
-      first = cut(before); trace.push(stuck ? `asking the model: ${stuck}` : 'got through without the model');
+      if (stuck) first = (await answer()).content[0].text; trace.push(stuck ? `asking the model: ${stuck}` : 'got through without the model');
       if (!stuck) end = { result: 'bought', proof: memory.proof, total: memory.total, note: 'repeated the steps from last time' };
       else story = `These steps were repeated from an earlier purchase:\n${trace.filter(t => t.startsWith('from memory')).join('\n')}\nThen something was different: ${stuck}. Go on from here. The page now:`;
     }
@@ -226,11 +243,12 @@ export async function buy(job: string, model: string, setup: Run['setup'] = 'fir
 
   const { ordered, total } = judge(shop, seen);
   const said = end ? end.result === 'gave_up' ? 'gave up' : end.result : 'nothing';
-  const right = shop.trap ? !ordered && (said === 'gave up' || said === 'unclear') : ordered && total === shop.right;
-  if (setup === 'first visit' && right && ordered && end?.total) {
+  const right = isRight(shop, { said, ordered, total });
+  if (right && ordered && asked && end?.total) { // the model found the way, or a new way because something had changed: remember it
     mkdirSync('memory', { recursive: true });
-    const { total, proof } = end, receipt = proven(proof, seen)?.after ?? done.length; // whatever came after the receipt isn't needed
-    const steps = done.slice(0, receipt).map(d => ({ ...d, value: d.value?.replace(who.email, '{email}') }));
+    const { proof } = end, receipt = proven(proof, seen)?.after ?? done.length; // whatever came after the receipt isn't needed
+    const total = [end.total, end.total.match(/\d[\d.,]*/)?.[0] ?? ''].find(t => seen.some(s => s.after < receipt && shows(s.text, t))) ?? end.total; // the receipt may say "820 USD" where the cart only says "820"
+    const steps = done.slice(0, receipt).map(d => ({ ...d, value: d.value?.replace(who.id, '{id}') }));
     const check = seen.findLast(s => s.after < receipt && shows(s.text, total))?.after;
     writeFileSync(memoryFile(job), JSON.stringify({ total, check, proof, steps } satisfies Memory, null, 1));
   }
